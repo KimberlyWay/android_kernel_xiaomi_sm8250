@@ -364,6 +364,20 @@ static bool is_batt_vendor_gyb;
 static bool is_batt_vendor_nvt;
 static bool is_low_temp_flag;
 
+static int fg_gen4_get_cycle_count(struct fg_gen4_chip *chip, int *count)
+{
+	if (!chip || !count)
+		return -EINVAL;
+	if (!chip->fg.soc_reporting_ready || !chip->fg.profile_available)
+		return -ENODATA;
+#ifdef CONFIG_BATT_VERIFY_BY_DS28E16
+	*count = READ_ONCE(chip->fg.maxim_cycle_count);
+	return *count < 0 ? -ENODATA : 0;
+#else
+	return get_cycle_count(chip->counter, count);
+#endif
+}
+
 static bool fg_profile_dump;
 static ssize_t profile_dump_show(struct device *dev, struct device_attribute
 		*attr, char *buf)
@@ -1511,58 +1525,89 @@ static int fg_gen4_get_cc_soc_sw(void *data, int *cc_soc_sw)
 	return rc;
 }
 
+static int fg_gen4_sdam_cookie_status(struct fg_gen4_chip *chip)
+{
+	u8 cookie[4];
+	u32 value;
+	int rc;
+
+	if (!chip->fg_nvmem)
+		return 0;
+	rc = nvmem_device_read(chip->fg_nvmem, SDAM_COOKIE_OFFSET_4BYTE,
+			      sizeof(cookie), cookie);
+	if (rc < 0)
+		return rc;
+	if (rc != sizeof(cookie))
+		return -EIO;
+	value = cookie[0] | (u32)cookie[1] << 8 |
+		(u32)cookie[2] << 16 | (u32)cookie[3] << 24;
+	return value == SDAM_COOKIE_4BYTE;
+}
+
 static int fg_gen4_restore_count(void *data, u16 *buf, int length)
 {
 	struct fg_gen4_chip *chip = data;
-	int id, rc = 0;
-	u8 tmp[2];
+	u8 raw[BUCKET_COUNT * 2];
+	int id, rc, migrated;
 
 	if (!chip)
 		return -ENODEV;
-
-	if (!buf || length > BUCKET_COUNT)
+	if (!buf || length <= 0 || length > BUCKET_COUNT)
 		return -EINVAL;
 
-	for (id = 0; id < length; id++) {
-		if (chip->fg_nvmem)
-			rc = nvmem_device_read(chip->fg_nvmem,
-				SDAM_CYCLE_COUNT_OFFSET + (id * 2), 2, tmp);
-		else
-			rc = fg_sram_read(&chip->fg, CYCLE_COUNT_WORD + id,
-					CYCLE_COUNT_OFFSET, (u8 *)tmp, 2,
-					FG_IMA_DEFAULT);
-		if (rc < 0)
-			pr_err("failed to read bucket %d rc=%d\n", id, rc);
-		else
-			*buf++ = tmp[0] | tmp[1] << 8;
+	migrated = fg_gen4_sdam_cookie_status(chip);
+	if (migrated < 0)
+		return migrated;
+	if (migrated) {
+		rc = nvmem_device_read(chip->fg_nvmem, SDAM_CYCLE_COUNT_OFFSET,
+				      length * 2, raw);
+		if (rc >= 0 && rc != length * 2)
+			return -EIO;
+	} else {
+		rc = fg_sram_read(&chip->fg, CYCLE_COUNT_WORD,
+				  CYCLE_COUNT_OFFSET, raw, length * 2,
+				  FG_IMA_DEFAULT);
 	}
+	if (rc < 0)
+		return rc;
 
-	return rc;
+	/* Do not compact later buckets over one that failed to read. */
+	for (id = 0; id < length; id++)
+		buf[id] = raw[id * 2] | (u16)raw[id * 2 + 1] << 8;
+	return 0;
 }
 
 static int fg_gen4_store_count(void *data, u16 *buf, int id, int length)
 {
 	struct fg_gen4_chip *chip = data;
-	int rc;
+	u8 raw[BUCKET_COUNT * 2];
+	int i, rc;
 
 	if (!chip)
 		return -ENODEV;
-
-	if (!buf || length > BUCKET_COUNT * 2 || id < 0 ||
-		id > BUCKET_COUNT - 1 || ((id * 2) + length) > BUCKET_COUNT * 2)
+	if (!buf || length <= 0 || length > sizeof(raw) || (length & 1) ||
+	    id < 0 || id >= BUCKET_COUNT || id * 2 + length > sizeof(raw))
 		return -EINVAL;
 
-	if (chip->fg_nvmem)
-		rc = nvmem_device_write(chip->fg_nvmem,
-			SDAM_CYCLE_COUNT_OFFSET + (id * 2), length, (u8 *)buf);
-	else
-		rc = fg_sram_write(&chip->fg, CYCLE_COUNT_WORD + id,
-				CYCLE_COUNT_OFFSET, (u8 *)buf, length,
-				FG_IMA_DEFAULT);
+	for (i = 0; i < length / 2; i++) {
+		raw[i * 2] = buf[i] & 0xff;
+		raw[i * 2 + 1] = buf[i] >> 8;
+	}
+	/* Keep the SRAM migration source current as well as the SDAM copy. */
+	rc = fg_sram_write(&chip->fg, CYCLE_COUNT_WORD + id,
+			   CYCLE_COUNT_OFFSET, raw, length, FG_IMA_DEFAULT);
 	if (rc < 0)
-		pr_err("failed to write bucket %d rc=%d\n", id, rc);
-
-	return rc;
+		return rc;
+	if (chip->fg_nvmem) {
+		rc = nvmem_device_write(chip->fg_nvmem,
+				       SDAM_CYCLE_COUNT_OFFSET + id * 2,
+				       length, raw);
+		if (rc < 0)
+			return rc;
+		if (rc != length)
+			return -EIO;
+	}
+	return 0;
 }
 
 /* All worker and helper functions below */
@@ -2713,11 +2758,7 @@ static void profile_load_work(struct work_struct *work)
 	if (!is_profile_load_required(chip))
 		goto done;
 
-	if (!chip->dt.multi_profile_load) {
-		clear_cycle_count(chip->counter);
-		if (chip->fg_nvmem && !is_sdam_cookie_set(chip))
-			fg_gen4_clear_sdam(chip);
-	}
+	/* Profile reload must not erase persistent cycle history. */
 
 	fg_dbg(fg, FG_STATUS, "profile loading started\n");
 
@@ -4619,48 +4660,48 @@ static void ds_page0_work(struct work_struct *work)
 	}
 }
 
-#define MAX_CYCLE_COUNT_CHECK 5
 static int sync_cycle_count(struct fg_gen4_chip *chip)
 {
 	struct fg_dev *fg = &chip->fg;
-	union power_supply_propval prop = {0, };
-	static int cycle_count_check;
-	int cycle_count;
+	union power_supply_propval prop = { 0, };
+	int count, rc, previous;
 
-	get_cycle_count(chip->counter, &cycle_count);
+	if (!fg->soc_reporting_ready || !fg->profile_available)
+		return -EAGAIN;
+	rc = get_cycle_count(chip->counter, &count);
+	if (rc < 0)
+		return rc;
 	if (!fg->max_verify_psy) {
 		fg->max_verify_psy = power_supply_get_by_name("batt_verify");
-		if (!fg->max_verify_psy) {
-			pr_err("Could not find batt_verify_psy\n");
+		if (!fg->max_verify_psy)
 			return -ENODEV;
-		}
 	}
-
-	if (fg->cycle_count == INT_MIN) {
-		if (cycle_count || cycle_count_check > MAX_CYCLE_COUNT_CHECK)
-			fg->cycle_count = cycle_count;
-		else
-			cycle_count_check++;
-	}
-
-	if (fg->maxim_cycle_count == INT_MIN) {
-		power_supply_get_property(fg->max_verify_psy,
+	if (READ_ONCE(fg->maxim_cycle_count) == INT_MIN) {
+		rc = power_supply_get_property(fg->max_verify_psy,
 				POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
-		fg->maxim_cycle_count = prop.intval;
+		if (rc < 0 || prop.intval < 0)
+			return rc < 0 ? rc : -ENODATA;
+		WRITE_ONCE(fg->maxim_cycle_count, prop.intval);
 	}
 
-	if (fg->cycle_count != INT_MIN && fg->cycle_count < cycle_count) {
-		prop.intval = 1;
-		power_supply_set_property(fg->max_verify_psy,
-				POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
-		power_supply_get_property(fg->max_verify_psy,
-				POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
-		fg->maxim_cycle_count = prop.intval;
-		pr_info("fg cycle_count[%d], last cycle_count[%d], dc_value[%d]\n",
-					cycle_count, fg->cycle_count, fg->maxim_cycle_count);
-		fg->cycle_count++;
-	}
+	previous = fg->cycle_count;
+	fg->cycle_count = count;
+	/* Zero is a valid restored baseline. Do not replay restoration jumps. */
+	if (previous == INT_MIN || count <= previous || count - previous != 1)
+		return 0;
 
+	prop.intval = 1;
+	rc = power_supply_set_property(fg->max_verify_psy,
+				POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
+	WRITE_ONCE(fg->maxim_cycle_count, INT_MIN);
+	/* A failed response cannot prove that the irreversible write did not run. */
+	if (rc < 0)
+		return rc;
+	rc = power_supply_get_property(fg->max_verify_psy,
+				POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
+	if (rc < 0 || prop.intval < 0)
+		return rc < 0 ? rc : -ENODATA;
+	WRITE_ONCE(fg->maxim_cycle_count, prop.intval);
 	return 0;
 }
 
@@ -4963,7 +5004,39 @@ static ssize_t esr_fast_cal_en_show(struct device *dev, struct device_attribute
 }
 static DEVICE_ATTR_RW(esr_fast_cal_en);
 
+static ssize_t cycle_count_info_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct fg_gen4_chip *chip = dev_get_drvdata(dev);
+	struct cycle_counter *counter;
+	int i, total = 0, reported = -1, rc;
+	ssize_t len;
+
+	if (!chip || !chip->counter)
+		return -ENODEV;
+	counter = chip->counter;
+	rc = fg_gen4_get_cycle_count(chip, &reported);
+	mutex_lock(&counter->lock);
+	for (i = 0; i < BUCKET_COUNT; i++)
+		total += counter->count[i];
+	len = scnprintf(buf, PAGE_SIZE,
+		"source=%s\nreported=%d\nreport_error=%d\n"
+		"fg_initialized=%d\nfg_last_error=%d\nfg_cycles=%d\n",
+		IS_ENABLED(CONFIG_BATT_VERIFY_BY_DS28E16) ? "ds28e16" : "fuel-gauge",
+		rc < 0 ? -1 : reported, rc, counter->initialized,
+		counter->last_error,
+		counter->initialized ? total / BUCKET_COUNT : -1);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "fg_buckets=");
+	for (i = 0; i < BUCKET_COUNT; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%u%s",
+			counter->count[i], i == BUCKET_COUNT - 1 ? "\n" : " ");
+	mutex_unlock(&counter->lock);
+	return len;
+}
+static DEVICE_ATTR_RO(cycle_count_info);
+
 static struct attribute *fg_attrs[] = {
+	&dev_attr_cycle_count_info.attr,
 	&dev_attr_profile_dump.attr,
 	&dev_attr_sram_dump_period_ms.attr,
 	&dev_attr_sram_dump_en.attr,
@@ -5293,11 +5366,7 @@ static int fg_psy_get_property(struct power_supply *psy,
 		rc = fg_gen4_get_charge_counter_shadow(chip, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
-#ifdef CONFIG_BATT_VERIFY_BY_DS28E16
-		pval->intval = fg->maxim_cycle_count;
-#else
-		rc = get_cycle_count(chip->counter, &pval->intval);
-#endif
+		rc = fg_gen4_get_cycle_count(chip, &pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNTS:
 		rc = get_cycle_counts(chip->counter, &pval->strval);
